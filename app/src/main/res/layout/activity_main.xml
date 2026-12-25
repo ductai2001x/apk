@@ -73,7 +73,7 @@
                 android:layout_height="38dp"
                 android:layout_marginStart="4dp"
                 android:layout_weight="1"
-                android:text="Đã xong &amp; Lưu"
+                android:text="Đã xong"
                 android:textSize="11sp" />
 
             <Button
