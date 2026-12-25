@@ -60,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private var queue: MutableList<AccountTask> = mutableListOf()
     private var currentTask: AccountTask? = null
     private var currentNewPassword: String = ""
+    private var currentTaskRetryCount = 0
     private var stepState: StepState = StepState.IDLE
     private var totalCount = 0
     private var doneCount = 0
@@ -110,7 +111,6 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            userAgentString = userAgentString.replace("; wv", "")
         }
 
         webView.webChromeClient = WebChromeClient()
@@ -215,16 +215,24 @@ class MainActivity : AppCompatActivity() {
 
         val task = queue.removeAt(0)
         currentTask = task
+        currentTaskRetryCount = 0
+        startTaskAttempt(task)
+    }
+
+    private fun startTaskAttempt(task: AccountTask) {
+        mainHandler.removeCallbacksAndMessages(null)
+        isProcessingTransition = false
         currentNewPassword = generateNewPassword()
 
         val index = totalCount - queue.size
+        val retryTag = if (currentTaskRetryCount > 0) " (Thử lại lần ${currentTaskRetryCount + 1}/2)" else ""
         if (task.toolType == "unlocktool") {
             stepState = StepState.UT_LOGIN
-            updateStatus("[$index/$totalCount] UnlockTool: ${task.username} | Mở trang login...")
+            updateStatus("[$index/$totalCount] UnlockTool: ${task.username}$retryTag | Mở trang login...")
             clearSessionAndLoad("https://unlocktool.net/post-in/")
         } else {
             stepState = StepState.TSM_LOGIN
-            updateStatus("[$index/$totalCount] TSM: ${task.username} | Mở trang login...")
+            updateStatus("[$index/$totalCount] TSM: ${task.username}$retryTag | Mở trang login...")
             clearSessionAndLoad("https://tsm-tool.com/login")
         }
     }
@@ -236,12 +244,14 @@ class MainActivity : AppCompatActivity() {
         when (stepState) {
             StepState.UT_LOGIN -> {
                 if ("/post-in" in lowerUrl) {
-                    updateStatus("UnlockTool (${task.username}): Chờ 2s để tải & bạn tích xác minh...")
                     mainHandler.removeCallbacksAndMessages(null)
-                    mainHandler.postDelayed({
-                        fillUnlockToolLogin(task)
-                        pollAndAutoSubmitLogin(isUnlockTool = true, task = task, attempt = 0)
-                    }, 2000L)
+                    checkIfInterstitialThenRun {
+                        updateStatus("UnlockTool (${task.username}): Chờ 2s để tải & bạn tích xác minh...")
+                        mainHandler.postDelayed({
+                            fillUnlockToolLogin(task)
+                            pollAndAutoSubmitLogin(isUnlockTool = true, task = task, attempt = 0)
+                        }, 2000L)
+                    }
                 } else if ("unlocktool.net" in lowerUrl && "/password-change" !in lowerUrl) {
                     stepState = StepState.UT_CHANGE_PASSWORD
                     updateStatus("UnlockTool (${task.username}): Đăng nhập OK! Mở trang đổi mật khẩu...")
@@ -301,12 +311,14 @@ class MainActivity : AppCompatActivity() {
 
             StepState.TSM_LOGIN -> {
                 if ("/login" in lowerUrl || "/sign-in" in lowerUrl) {
-                    updateStatus("TSM (${task.username}): Chờ 2s để tải form...")
                     mainHandler.removeCallbacksAndMessages(null)
-                    mainHandler.postDelayed({
-                        fillTsmLogin(task)
-                        pollAndAutoSubmitLogin(isUnlockTool = false, task = task, attempt = 0)
-                    }, 2000L)
+                    checkIfInterstitialThenRun {
+                        updateStatus("TSM (${task.username}): Chờ 2s để tải form...")
+                        mainHandler.postDelayed({
+                            fillTsmLogin(task)
+                            pollAndAutoSubmitLogin(isUnlockTool = false, task = task, attempt = 0)
+                        }, 2000L)
+                    }
                 } else if ("tsm-tool.com" in lowerUrl && "act=userupdate" !in lowerUrl) {
                     checkTsmLoggedInAndGoUpdate(task)
                 }
@@ -364,6 +376,25 @@ class MainActivity : AppCompatActivity() {
             StepState.TSM_LOGIN -> fillTsmLogin(task)
             StepState.TSM_USER_UPDATE -> fillAndSubmitTsmPassword(currentNewPassword)
             else -> Toast.makeText(this, "Không có form cần điền ở bước này.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun checkIfInterstitialThenRun(onReady: () -> Unit) {
+        val js = """
+            (function() {
+                var t = (document.title + ' ' + (document.body ? document.body.innerText : '')).toLowerCase();
+                return t.indexOf('just a moment') !== -1 ||
+                       t.indexOf('checking your browser') !== -1 ||
+                       t.indexOf('performing security verification') !== -1 ||
+                       t.indexOf('verifying you are human') !== -1;
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { res ->
+            if (res == "true") {
+                updateStatus("Đang ở màn hình xác minh bảo mật — hãy tích (nếu có) và chờ trang tải...")
+            } else {
+                onReady()
+            }
         }
     }
 
@@ -593,6 +624,15 @@ class MainActivity : AppCompatActivity() {
         val task = currentTask ?: return
         if (isProcessingTransition) return
         isProcessingTransition = true
+
+        if (currentTaskRetryCount < 1) {
+            currentTaskRetryCount++
+            updateStatus("${task.username} lỗi ($reason) — tự động thử lại lần 2...")
+            mainHandler.postDelayed({
+                startTaskAttempt(task)
+            }, 1500L)
+            return
+        }
 
         val uri = getMongoUri()
         updateStatus("Đang trả ${task.username} về 'waiting' ($reason)...")
