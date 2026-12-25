@@ -50,6 +50,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var btnConfig: Button
     private lateinit var btnStart: Button
+    private lateinit var btnBack: Button
+    private lateinit var btnReload: Button
     private lateinit var btnFill: Button
     private lateinit var btnDone: Button
     private lateinit var btnSkip: Button
@@ -78,6 +80,8 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webView)
         btnConfig = findViewById(R.id.btnConfig)
         btnStart = findViewById(R.id.btnStart)
+        btnBack = findViewById(R.id.btnBack)
+        btnReload = findViewById(R.id.btnReload)
         btnFill = findViewById(R.id.btnFill)
         btnDone = findViewById(R.id.btnDone)
         btnSkip = findViewById(R.id.btnSkip)
@@ -89,9 +93,17 @@ class MainActivity : AppCompatActivity() {
 
         btnConfig.setOnClickListener { showMongoConfigDialog() }
         btnStart.setOnClickListener { startBatch() }
+        btnBack.setOnClickListener {
+            if (webView.canGoBack()) {
+                webView.goBack()
+            } else {
+                Toast.makeText(this, "Không thể quay lại thêm.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnReload.setOnClickListener { webView.reload() }
         btnFill.setOnClickListener { fillCurrentPageManually() }
         btnDone.setOnClickListener { markCurrentSuccessAndNext() }
-        btnSkip.setOnClickListener { rollbackCurrentAndNext("Người dùng bỏ qua") }
+        btnSkip.setOnClickListener { rollbackCurrentAndNext("Người dùng bỏ qua", allowRetry = false) }
 
         if (!prefs.getBoolean(PREF_INITIAL_URI_PROMPT_SHOWN, false) && getMongoUri().isEmpty()) {
             prefs.edit().putBoolean(PREF_INITIAL_URI_PROMPT_SHOWN, true).apply()
@@ -111,6 +123,7 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            userAgentString = userAgentString.replace("; wv", "")
         }
 
         webView.webChromeClient = WebChromeClient()
@@ -195,10 +208,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearSessionAndLoad(url: String) {
-        CookieManager.getInstance().removeSessionCookies {
-            CookieManager.getInstance().flush()
-            webView.loadUrl(url)
+        // Chỉ xóa cookie đăng nhập của web, giữ nguyên cf_clearance của Cloudflare
+        val cm = CookieManager.getInstance()
+        val domain = if ("unlocktool.net" in url) "https://unlocktool.net" else "https://tsm-tool.com"
+        for (name in listOf("sessionid", "PHPSESSID", "csrftoken")) {
+            cm.setCookie(domain, "$name=; Max-Age=0; path=/")
         }
+        cm.flush()
+        webView.loadUrl(url)
     }
 
     private fun processNextTask() {
@@ -237,21 +254,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isCloudflareInterstitialTitle(title: String?): Boolean {
+        val t = title?.lowercase().orEmpty()
+        return "just a moment" in t ||
+            "attention required" in t ||
+            "security verification" in t ||
+            "checking your browser" in t
+    }
+
     private fun handlePageFinished(url: String) {
         val task = currentTask ?: return
         val lowerUrl = url.lowercase()
+
+        // Tuyệt đối không chèn JS trong lúc Cloudflare đang xác minh trang
+        if (isCloudflareInterstitialTitle(webView.title)) {
+            updateStatus("Cloudflare đang xác minh — vui lòng tích ô (nếu có) và chờ tải xong...")
+            return
+        }
 
         when (stepState) {
             StepState.UT_LOGIN -> {
                 if ("/post-in" in lowerUrl) {
                     mainHandler.removeCallbacksAndMessages(null)
-                    checkIfInterstitialThenRun {
-                        updateStatus("UnlockTool (${task.username}): Chờ 2s để tải & bạn tích xác minh...")
-                        mainHandler.postDelayed({
-                            fillUnlockToolLogin(task)
-                            pollAndAutoSubmitLogin(isUnlockTool = true, task = task, attempt = 0)
-                        }, 2000L)
-                    }
+                    updateStatus("UnlockTool (${task.username}): Chờ 2s để form & xác minh hiển thị...")
+                    mainHandler.postDelayed({
+                        fillUnlockToolLogin(task)
+                        pollAndAutoSubmitLogin(isUnlockTool = true, task = task, attempt = 0)
+                    }, 2000L)
                 } else if ("unlocktool.net" in lowerUrl && "/password-change" !in lowerUrl) {
                     stepState = StepState.UT_CHANGE_PASSWORD
                     updateStatus("UnlockTool (${task.username}): Đăng nhập OK! Mở trang đổi mật khẩu...")
@@ -261,12 +290,12 @@ class MainActivity : AppCompatActivity() {
 
             StepState.UT_WAIT_LOGIN_RESULT -> {
                 if ("/post-in" in lowerUrl) {
-                    // Vẫn ở trang login -> kiểm tra lỗi sai mật khẩu hoặc chờ redirect
                     webView.evaluateJavascript(
-                        "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return t.indexOf('please enter a correct')!==-1 || t.indexOf('invalid')!==-1 || t.indexOf('incorrect')!==-1; })();"
+                        "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return t.indexOf('please enter a correct')!==-1 || t.indexOf('invalid')!==-1 || t.indexOf('incorrect')!==-1 || t.indexOf('verification failed')!==-1; })();"
                     ) { isErr ->
                         if (isErr == "true") {
-                            rollbackCurrentAndNext("UnlockTool sai tài khoản/mật khẩu")
+                            mainHandler.removeCallbacksAndMessages(null)
+                            rollbackCurrentAndNext("UnlockTool đăng nhập thất bại")
                         }
                     }
                 } else if ("unlocktool.net" in lowerUrl && "/password-change" !in lowerUrl) {
@@ -312,13 +341,11 @@ class MainActivity : AppCompatActivity() {
             StepState.TSM_LOGIN -> {
                 if ("/login" in lowerUrl || "/sign-in" in lowerUrl) {
                     mainHandler.removeCallbacksAndMessages(null)
-                    checkIfInterstitialThenRun {
-                        updateStatus("TSM (${task.username}): Chờ 2s để tải form...")
-                        mainHandler.postDelayed({
-                            fillTsmLogin(task)
-                            pollAndAutoSubmitLogin(isUnlockTool = false, task = task, attempt = 0)
-                        }, 2000L)
-                    }
+                    updateStatus("TSM (${task.username}): Chờ 2s để tải form...")
+                    mainHandler.postDelayed({
+                        fillTsmLogin(task)
+                        pollAndAutoSubmitLogin(isUnlockTool = false, task = task, attempt = 0)
+                    }, 2000L)
                 } else if ("tsm-tool.com" in lowerUrl && "act=userupdate" !in lowerUrl) {
                     checkTsmLoggedInAndGoUpdate(task)
                 }
@@ -379,25 +406,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun checkIfInterstitialThenRun(onReady: () -> Unit) {
-        val js = """
-            (function() {
-                var t = (document.title + ' ' + (document.body ? document.body.innerText : '')).toLowerCase();
-                return t.indexOf('just a moment') !== -1 ||
-                       t.indexOf('checking your browser') !== -1 ||
-                       t.indexOf('performing security verification') !== -1 ||
-                       t.indexOf('verifying you are human') !== -1;
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js) { res ->
-            if (res == "true") {
-                updateStatus("Đang ở màn hình xác minh bảo mật — hãy tích (nếu có) và chờ trang tải...")
-            } else {
-                onReady()
-            }
-        }
-    }
-
     private fun pollAndAutoSubmitLogin(isUnlockTool: Boolean, task: AccountTask, attempt: Int) {
         if (currentTask?.id != task.id) return
         if (attempt > 60) {
@@ -408,6 +416,7 @@ class MainActivity : AppCompatActivity() {
         val checkJs = if (isUnlockTool) {
             """
             (function() {
+                if (!document.querySelector("input[type='password']")) return "NO_BTN";
                 var cf = document.querySelector("input[name='cf-turnstile-response']");
                 var tokenReady = !!(cf && cf.value && cf.value.trim().length > 10);
                 if (!tokenReady) return "WAIT_TURNSTILE";
@@ -426,6 +435,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             """
             (function() {
+                if (!document.querySelector("input[type='password']")) return "NO_BTN";
                 var cf = document.querySelector("input[name='cf-turnstile-response']");
                 var hasTurnstile = !!cf || !!document.querySelector("iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile'], .cf-turnstile");
                 var tokenReady = !hasTurnstile || (cf && cf.value && cf.value.trim().length > 10);
@@ -620,12 +630,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun rollbackCurrentAndNext(reason: String) {
+    private fun rollbackCurrentAndNext(reason: String, allowRetry: Boolean = true) {
         val task = currentTask ?: return
         if (isProcessingTransition) return
         isProcessingTransition = true
 
-        if (currentTaskRetryCount < 1) {
+        if (allowRetry && currentTaskRetryCount < 1) {
             currentTaskRetryCount++
             updateStatus("${task.username} lỗi ($reason) — tự động thử lại lần 2...")
             mainHandler.postDelayed({
