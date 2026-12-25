@@ -339,9 +339,10 @@ class MainActivity : AppCompatActivity() {
                 if ("/login" in lowerUrl || "/sign-in" in lowerUrl || "/signin" in lowerUrl || "act=login" in lowerUrl) {
                     mainHandler.removeCallbacksAndMessages(null)
                     markCurrentSuccessAndNext()
-                } else {
+                } else if ("tsm-tool.com" in lowerUrl && "act=userupdate" !in lowerUrl && "user-update" !in lowerUrl) {
+                    // Trên mobile, TSM đổi mật khẩu xong có thể quay về trang chủ ở trạng thái đã đăng xuất
                     webView.evaluateJavascript(
-                        "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return (!!document.querySelector(\"input[type='password']\") && !document.querySelector('#quickBtn')) || t.indexOf('sign in to your tsm account')!==-1 || t.indexOf('login to your tsm account')!==-1; })();"
+                        "(function(){ var h=(document.body?document.body.innerHTML:'').toLowerCase(); var t=(document.body?document.body.innerText:'').toLowerCase(); var loggedOut = h.indexOf('act=logout')===-1 && h.indexOf('?act=userupdate')===-1 && !document.querySelector('#quickBtn'); return loggedOut || !!document.querySelector(\"input[type='password']\") || t.indexOf('sign in')!==-1 || t.indexOf('login')!==-1; })();"
                     ) { result ->
                         if (result == "true") {
                             mainHandler.removeCallbacksAndMessages(null)
@@ -373,10 +374,29 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val checkJs = """
+        val checkJs = if (isUnlockTool) {
+            """
             (function() {
                 var cf = document.querySelector("input[name='cf-turnstile-response']");
-                var hasTurnstile = !!cf || !!document.querySelector("iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']");
+                var tokenReady = !!(cf && cf.value && cf.value.trim().length > 10);
+                if (!tokenReady) return "WAIT_TURNSTILE";
+                var btn = document.querySelector("button[type='submit'], input[type='submit']")
+                    || Array.from(document.querySelectorAll("button")).find(function(b) {
+                        var txt = (b.innerText || b.textContent || "").toLowerCase();
+                        return txt.indexOf("login") !== -1 || txt.indexOf("sign in") !== -1;
+                    });
+                if (btn) {
+                    btn.click();
+                    return "CLICKED";
+                }
+                return "NO_BTN";
+            })();
+            """.trimIndent()
+        } else {
+            """
+            (function() {
+                var cf = document.querySelector("input[name='cf-turnstile-response']");
+                var hasTurnstile = !!cf || !!document.querySelector("iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile'], .cf-turnstile");
                 var tokenReady = !hasTurnstile || (cf && cf.value && cf.value.trim().length > 10);
                 if (!tokenReady) return "WAIT_TURNSTILE";
                 var btn = document.querySelector("button[type='submit'], input[type='submit']")
@@ -390,7 +410,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 return "NO_BTN";
             })();
-        """.trimIndent()
+            """.trimIndent()
+        }
 
         webView.evaluateJavascript(checkJs) { raw ->
             val res = raw.trim('"')
