@@ -36,8 +36,11 @@ class MainActivity : AppCompatActivity() {
     private enum class StepState {
         IDLE,
         UT_LOGIN,
+        UT_WAIT_LOGIN_RESULT,
         UT_CHANGE_PASSWORD,
+        UT_WAIT_PASSWORD_DONE,
         TSM_LOGIN,
+        TSM_WAIT_LOGIN_RESULT,
         TSM_USER_UPDATE,
         TSM_WAIT_LOGOUT
     }
@@ -237,11 +240,29 @@ class MainActivity : AppCompatActivity() {
                     mainHandler.removeCallbacksAndMessages(null)
                     mainHandler.postDelayed({
                         fillUnlockToolLogin(task)
+                        pollAndAutoSubmitLogin(isUnlockTool = true, task = task, attempt = 0)
                     }, 2000L)
                 } else if ("unlocktool.net" in lowerUrl && "/password-change" !in lowerUrl) {
-                    // Đã đăng nhập thành công -> chuyển sang trang đổi mật khẩu
                     stepState = StepState.UT_CHANGE_PASSWORD
-                    updateStatus("UnlockTool (${task.username}): Đang mở trang đổi mật khẩu...")
+                    updateStatus("UnlockTool (${task.username}): Đăng nhập OK! Mở trang đổi mật khẩu...")
+                    webView.loadUrl("https://unlocktool.net/password-change/")
+                }
+            }
+
+            StepState.UT_WAIT_LOGIN_RESULT -> {
+                if ("/post-in" in lowerUrl) {
+                    // Vẫn ở trang login -> kiểm tra lỗi sai mật khẩu hoặc chờ redirect
+                    webView.evaluateJavascript(
+                        "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return t.indexOf('please enter a correct')!==-1 || t.indexOf('invalid')!==-1 || t.indexOf('incorrect')!==-1; })();"
+                    ) { isErr ->
+                        if (isErr == "true") {
+                            rollbackCurrentAndNext("UnlockTool sai tài khoản/mật khẩu")
+                        }
+                    }
+                } else if ("unlocktool.net" in lowerUrl && "/password-change" !in lowerUrl) {
+                    mainHandler.removeCallbacksAndMessages(null)
+                    stepState = StepState.UT_CHANGE_PASSWORD
+                    updateStatus("UnlockTool (${task.username}): Đăng nhập OK! Mở trang đổi mật khẩu...")
                     webView.loadUrl("https://unlocktool.net/password-change/")
                 }
             }
@@ -250,37 +271,64 @@ class MainActivity : AppCompatActivity() {
                 if ("/password-change/done" in lowerUrl) {
                     markCurrentSuccessAndNext()
                 } else if ("/password-change" in lowerUrl) {
-                    updateStatus("UnlockTool (${task.username}): Đang điền mật khẩu mới: $currentNewPassword")
+                    updateStatus("UnlockTool (${task.username}): Đang điền & gửi mật khẩu mới: $currentNewPassword")
+                    mainHandler.removeCallbacksAndMessages(null)
                     mainHandler.postDelayed({
                         fillAndSubmitUnlockToolPassword(task.currentPassword, currentNewPassword)
                     }, 1500L)
                 }
             }
 
+            StepState.UT_WAIT_PASSWORD_DONE -> {
+                if ("/password-change/done" in lowerUrl) {
+                    mainHandler.removeCallbacksAndMessages(null)
+                    markCurrentSuccessAndNext()
+                } else if ("/password-change" in lowerUrl) {
+                    webView.evaluateJavascript(
+                        "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return t.indexOf('your old password was entered incorrectly')!==-1 || t.indexOf('password change successful')!==-1 ? t : ''; })();"
+                    ) { textJson ->
+                        val lower = textJson.lowercase()
+                        if ("password change successful" in lower) {
+                            mainHandler.removeCallbacksAndMessages(null)
+                            markCurrentSuccessAndNext()
+                        } else if ("incorrectly" in lower) {
+                            mainHandler.removeCallbacksAndMessages(null)
+                            rollbackCurrentAndNext("UnlockTool báo mật khẩu cũ không đúng")
+                        }
+                    }
+                }
+            }
+
             StepState.TSM_LOGIN -> {
                 if ("/login" in lowerUrl || "/sign-in" in lowerUrl) {
-                    updateStatus("TSM (${task.username}): Chờ 2s để tải & bạn tích xác minh (nếu có)...")
+                    updateStatus("TSM (${task.username}): Chờ 2s để tải form...")
                     mainHandler.removeCallbacksAndMessages(null)
                     mainHandler.postDelayed({
                         fillTsmLogin(task)
+                        pollAndAutoSubmitLogin(isUnlockTool = false, task = task, attempt = 0)
                     }, 2000L)
                 } else if ("tsm-tool.com" in lowerUrl && "act=userupdate" !in lowerUrl) {
-                    // Kiểm tra xem đã login chưa
-                    webView.evaluateJavascript(
-                        "(function(){ var h=document.body?document.body.innerHTML.toLowerCase():''; return h.indexOf('logout')!==-1 || h.indexOf('userupdate')!==-1; })();"
-                    ) { result ->
-                        if (result == "true") {
-                            stepState = StepState.TSM_USER_UPDATE
-                            updateStatus("TSM (${task.username}): Đang mở trang đổi mật khẩu...")
-                            webView.loadUrl("https://tsm-tool.com/?act=UserUpdate")
-                        }
+                    checkTsmLoggedInAndGoUpdate(task)
+                }
+            }
+
+            StepState.TSM_WAIT_LOGIN_RESULT -> {
+                webView.evaluateJavascript(
+                    "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return t.indexOf('wrong credentials')!==-1 || t.indexOf('not activated')!==-1; })();"
+                ) { isErr ->
+                    if (isErr == "true") {
+                        mainHandler.removeCallbacksAndMessages(null)
+                        rollbackCurrentAndNext("TSM sai tài khoản/mật khẩu")
+                    } else if ("tsm-tool.com" in lowerUrl && "act=userupdate" !in lowerUrl) {
+                        checkTsmLoggedInAndGoUpdate(task)
                     }
                 }
             }
 
             StepState.TSM_USER_UPDATE -> {
                 if ("act=userupdate" in lowerUrl || "user-update" in lowerUrl) {
-                    updateStatus("TSM (${task.username}): Đang điền mật khẩu mới: $currentNewPassword")
+                    updateStatus("TSM (${task.username}): Đang điền & gửi mật khẩu mới: $currentNewPassword")
+                    mainHandler.removeCallbacksAndMessages(null)
                     mainHandler.postDelayed({
                         fillAndSubmitTsmPassword(currentNewPassword)
                     }, 1500L)
@@ -288,13 +336,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             StepState.TSM_WAIT_LOGOUT -> {
-                if ("/login" in lowerUrl || "/sign-in" in lowerUrl || "act=login" in lowerUrl) {
+                if ("/login" in lowerUrl || "/sign-in" in lowerUrl || "/signin" in lowerUrl || "act=login" in lowerUrl) {
+                    mainHandler.removeCallbacksAndMessages(null)
                     markCurrentSuccessAndNext()
                 } else {
                     webView.evaluateJavascript(
-                        "(function(){ return !!document.querySelector(\"input[type='password']\") && !document.querySelector('#quickBtn'); })();"
+                        "(function(){ var t=(document.body?document.body.innerText:'').toLowerCase(); return (!!document.querySelector(\"input[type='password']\") && !document.querySelector('#quickBtn')) || t.indexOf('sign in to your tsm account')!==-1 || t.indexOf('login to your tsm account')!==-1; })();"
                     ) { result ->
                         if (result == "true") {
+                            mainHandler.removeCallbacksAndMessages(null)
                             markCurrentSuccessAndNext()
                         }
                     }
@@ -313,6 +363,76 @@ class MainActivity : AppCompatActivity() {
             StepState.TSM_LOGIN -> fillTsmLogin(task)
             StepState.TSM_USER_UPDATE -> fillAndSubmitTsmPassword(currentNewPassword)
             else -> Toast.makeText(this, "Không có form cần điền ở bước này.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun pollAndAutoSubmitLogin(isUnlockTool: Boolean, task: AccountTask, attempt: Int) {
+        if (currentTask?.id != task.id) return
+        if (attempt > 60) {
+            rollbackCurrentAndNext("Hết thời gian chờ xác minh/đăng nhập")
+            return
+        }
+
+        val checkJs = """
+            (function() {
+                var cf = document.querySelector("input[name='cf-turnstile-response']");
+                var hasTurnstile = !!cf || !!document.querySelector("iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']");
+                var tokenReady = !hasTurnstile || (cf && cf.value && cf.value.trim().length > 10);
+                if (!tokenReady) return "WAIT_TURNSTILE";
+                var btn = document.querySelector("button[type='submit'], input[type='submit']")
+                    || Array.from(document.querySelectorAll("button")).find(function(b) {
+                        var txt = (b.innerText || b.textContent || "").toLowerCase();
+                        return txt.indexOf("login") !== -1 || txt.indexOf("sign in") !== -1;
+                    });
+                if (btn) {
+                    btn.click();
+                    return "CLICKED";
+                }
+                return "NO_BTN";
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(checkJs) { raw ->
+            val res = raw.trim('"')
+            when (res) {
+                "CLICKED" -> {
+                    stepState = if (isUnlockTool) StepState.UT_WAIT_LOGIN_RESULT else StepState.TSM_WAIT_LOGIN_RESULT
+                    updateStatus("${if (isUnlockTool) "UnlockTool" else "TSM"} (${task.username}): Đã tự bấm Login, đang chờ phản hồi...")
+                    mainHandler.postDelayed({
+                        if (currentTask?.id == task.id &&
+                            (stepState == StepState.UT_WAIT_LOGIN_RESULT || stepState == StepState.TSM_WAIT_LOGIN_RESULT)
+                        ) {
+                            rollbackCurrentAndNext("Đăng nhập không thành công (timeout)")
+                        }
+                    }, 15000L)
+                }
+                "WAIT_TURNSTILE" -> {
+                    if (attempt == 0) {
+                        updateStatus("${if (isUnlockTool) "UnlockTool" else "TSM"} (${task.username}): Hãy tích ô xác minh — app sẽ tự bấm Login ngay sau đó!")
+                    }
+                    mainHandler.postDelayed({
+                        pollAndAutoSubmitLogin(isUnlockTool, task, attempt + 1)
+                    }, 800L)
+                }
+                else -> {
+                    mainHandler.postDelayed({
+                        pollAndAutoSubmitLogin(isUnlockTool, task, attempt + 1)
+                    }, 800L)
+                }
+            }
+        }
+    }
+
+    private fun checkTsmLoggedInAndGoUpdate(task: AccountTask) {
+        webView.evaluateJavascript(
+            "(function(){ var h=document.body?document.body.innerHTML.toLowerCase():''; return h.indexOf('logout')!==-1 || h.indexOf('userupdate')!==-1; })();"
+        ) { result ->
+            if (result == "true") {
+                mainHandler.removeCallbacksAndMessages(null)
+                stepState = StepState.TSM_USER_UPDATE
+                updateStatus("TSM (${task.username}): Đăng nhập OK! Mở trang đổi mật khẩu...")
+                webView.loadUrl("https://tsm-tool.com/?act=UserUpdate")
+            }
         }
     }
 
@@ -340,6 +460,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fillAndSubmitUnlockToolPassword(oldPass: String, newPass: String) {
+        val task = currentTask ?: return
+        stepState = StepState.UT_WAIT_PASSWORD_DONE
         val o = JSONObject.quote(oldPass)
         val n = JSONObject.quote(newPass)
         val js = """
@@ -354,11 +476,18 @@ class MainActivity : AppCompatActivity() {
                 setVal(document.querySelector("input[name='old_password']"), $o);
                 setVal(document.querySelector("input[name='new_password1']"), $n);
                 setVal(document.querySelector("input[name='new_password2']"), $n);
-                var btn = document.querySelector("button[type='submit']");
+                var btn = document.querySelector("button[type='submit'], input[type='submit']");
                 if (btn) btn.click();
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+
+        // Timeout 15s giống main.py: nếu không sang /done thì rollback về waiting
+        mainHandler.postDelayed({
+            if (currentTask?.id == task.id && stepState == StepState.UT_WAIT_PASSWORD_DONE) {
+                rollbackCurrentAndNext("UnlockTool không xác nhận đổi mật khẩu thành công sau 15s")
+            }
+        }, 15000L)
     }
 
     private fun fillTsmLogin(task: AccountTask) {
@@ -385,6 +514,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fillAndSubmitTsmPassword(newPass: String) {
+        val task = currentTask ?: return
         val n = JSONObject.quote(newPass)
         stepState = StepState.TSM_WAIT_LOGOUT
         val js = """
@@ -401,6 +531,13 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+
+        // Giống run2.py: chờ tối đa 20s xem TSM có tự logout không; không logout = thất bại -> rollback
+        mainHandler.postDelayed({
+            if (currentTask?.id == task.id && stepState == StepState.TSM_WAIT_LOGOUT) {
+                rollbackCurrentAndNext("TSM không tự logout sau 20s (chưa xác nhận đổi MK)")
+            }
+        }, 20000L)
     }
 
     private fun markCurrentSuccessAndNext() {
