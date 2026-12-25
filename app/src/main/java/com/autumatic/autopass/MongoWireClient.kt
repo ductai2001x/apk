@@ -122,8 +122,17 @@ class MongoWireClient(rawUri: String) : Closeable {
 
         if (parsed.username.isNotEmpty()) {
             val mechs = helloResp.getList("saslSupportedMechs", String::class.java) ?: emptyList()
-            val useSha256 = mechs.contains("SCRAM-SHA-256") || !mechs.contains("SCRAM-SHA-1")
-            authenticateScram(parsed.authSource, parsed.username, parsed.password, useSha256)
+            val primarySha256 = mechs.contains("SCRAM-SHA-256") || !mechs.contains("SCRAM-SHA-1")
+            try {
+                authenticateScram(parsed.authSource, parsed.username, parsed.password, primarySha256)
+            } catch (e: Exception) {
+                val fallbackSha256 = !primarySha256
+                if (mechs.isEmpty() || mechs.contains(if (fallbackSha256) "SCRAM-SHA-256" else "SCRAM-SHA-1")) {
+                    authenticateScram(parsed.authSource, parsed.username, parsed.password, fallbackSha256)
+                } else {
+                    throw e
+                }
+            }
         }
     }
 
@@ -190,7 +199,13 @@ class MongoWireClient(rawUri: String) : Closeable {
         }
 
         val salt = Base64.decode(saltB64, Base64.DEFAULT)
-        val saltedPassword = pbkdf2(password, salt, iterations, pbkdf2Alg, keyLenBits)
+        // MongoDB SCRAM-SHA-1 dùng md5Hex("username:mongo:password"), còn SCRAM-SHA-256 dùng password gốc
+        val scramSecret = if (useSha256) {
+            password
+        } else {
+            md5Hex("$user:mongo:$password")
+        }
+        val saltedPassword = pbkdf2(scramSecret, salt, iterations, pbkdf2Alg, keyLenBits)
         val clientKey = hmac(hmacAlg, saltedPassword, "Client Key".toByteArray(Charsets.UTF_8))
         val storedKey = MessageDigest.getInstance(hashAlg).digest(clientKey)
 
@@ -229,6 +244,11 @@ class MongoWireClient(rawUri: String) : Closeable {
             val errmsg = doc.getString("errmsg") ?: doc.toJson()
             throw IllegalStateException("MongoDB $step thất bại: $errmsg")
         }
+    }
+
+    private fun md5Hex(input: String): String {
+        val digest = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun pbkdf2(

@@ -39,8 +39,8 @@ object SrvResolver {
         }
 
         val txtOptions = queryDns(host, 16) { data ->
-            data.trim().removeSurrounding("\"")
-        }.joinToString("&")
+            data.replace("\"", "").replace(" ", "").trim()
+        }.filter { it.isNotEmpty() }.joinToString("&")
 
         val pathPart = pathAndQuery.substringBefore('?')
         val existingQuery = pathAndQuery.substringAfter('?', "")

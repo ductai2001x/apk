@@ -107,6 +107,7 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            userAgentString = userAgentString.replace("; wv", "")
         }
 
         webView.webChromeClient = WebChromeClient()
